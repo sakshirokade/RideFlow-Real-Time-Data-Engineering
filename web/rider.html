@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RideFlow – Book a ride</title>
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #1d2433; }
+  #map { position: absolute; inset: 0; }
+  .panel { position: absolute; top: 16px; left: 16px; width: 340px; z-index: 1000; background: #fff;
+           border-radius: 14px; box-shadow: 0 6px 24px rgba(0,0,0,.18); padding: 18px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #667085; font-size: 13px; margin-bottom: 14px; }
+  .step { font-size: 14px; margin: 6px 0; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  select, button { width: 100%; padding: 10px; border-radius: 10px; font-size: 15px; margin-top: 10px; }
+  select { border: 1px solid #d0d5dd; background: #fff; }
+  button { border: 0; background: #111827; color: #fff; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #98a2b3; cursor: default; }
+  .card { margin-top: 14px; padding: 12px; border-radius: 10px; background: #f6f7f9; display: none; }
+  .row { display: flex; justify-content: space-between; font-size: 14px; margin: 5px 0; }
+  .big { font-size: 22px; font-weight: 700; }
+  .surge { color: #b42318; font-weight: 600; }
+  .muted { color: #667085; font-size: 12px; }
+  .status { font-weight: 600; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel">
+  <h1>🚖 RideFlow</h1>
+  <div class="sub">New York City · live from the RideFlow pipeline</div>
+  <div class="step"><span class="dot" style="background:#12b76a"></span><span id="pickupText">Click the map to set your pickup</span></div>
+  <div class="step"><span class="dot" style="background:#f04438"></span><span id="dropText">…then click again for your drop</span></div>
+  <select id="vehicle">
+    <option value="standard">Standard</option>
+    <option value="shared">Shared</option>
+    <option value="comfort">Comfort</option>
+    <option value="xl">XL (up to 6)</option>
+    <option value="black">Black</option>
+  </select>
+  <button id="book" disabled>Request ride</button>
+  <button id="reset" style="background:#fff;color:#111827;border:1px solid #d0d5dd">Start over</button>
+
+  <div class="card" id="result">
+    <div class="status" id="status"></div>
+    <div class="row"><span>Fare</span><span class="big" id="fare"></span></div>
+    <div class="row"><span>Surge</span><span id="surge"></span></div>
+    <div class="row"><span>Driver arrives in</span><span id="pickupEta"></span></div>
+    <div class="row"><span>Trip time</span><span id="tripEta"></span></div>
+    <div class="row"><span>Driver</span><span id="driver"></span></div>
+    <div class="row"><span>Driver distance</span><span id="driverKm"></span></div>
+    <div class="muted" id="latency"></div>
+  </div>
+</div>
+
+<script>
+const riderId = "WEB-" + Math.random().toString(36).slice(2, 10).toUpperCase();
+const map = L.map("map").setView([40.754, -73.984], 13);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            { attribution: "© OpenStreetMap contributors", maxZoom: 19 }).addTo(map);
+
+const pin = (color) => L.divIcon({ className: "", iconSize: [18, 18],
+  html: `<div style="width:18px;height:18px;border-radius:50%;background:${color};border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)"></div>` });
+const carIcon = L.divIcon({ className: "", iconSize: [30, 30], html: '<div style="font-size:26px">🚕</div>' });
+
+let pickup = null, drop = null, pickupMarker = null, dropMarker = null;
+let driverMarker = null, driverLine = null, booking = null;
+
+map.on("click", (e) => {
+  if (booking) return;
+  if (!pickup) {
+    pickup = e.latlng;
+    pickupMarker = L.marker(pickup, { icon: pin("#12b76a") }).addTo(map);
+    document.getElementById("pickupText").textContent = `Pickup ${pickup.lat.toFixed(4)}, ${pickup.lng.toFixed(4)}`;
+  } else if (!drop) {
+    drop = e.latlng;
+    dropMarker = L.marker(drop, { icon: pin("#f04438") }).addTo(map);
+    document.getElementById("dropText").textContent = `Drop ${drop.lat.toFixed(4)}, ${drop.lng.toFixed(4)}`;
+    document.getElementById("book").disabled = false;
+  }
+});
+
+document.getElementById("reset").onclick = () => location.reload();
+
+// Live updates for this rider, pushed by the server
+const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/rider/${riderId}`);
+ws.onmessage = (msg) => {
+  const m = JSON.parse(msg.data);
+  if (m.type === "booking") showBooking(m.booking);
+  if (m.type === "driver") moveDriver(m.ping);
+};
+
+let sentAt = 0;
+document.getElementById("book").onclick = async () => {
+  const btn = document.getElementById("book");
+  btn.disabled = true; btn.textContent = "Finding your driver…";
+  sentAt = performance.now();
+  await fetch("/api/book", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rider_id: riderId, vehicle_type: document.getElementById("vehicle").value,
+                           pickup_lat: pickup.lat, pickup_lon: pickup.lng, drop_lat: drop.lat, drop_lon: drop.lng })
+  });
+};
+
+function showBooking(b) {
+  booking = b;
+  const btn = document.getElementById("book");
+  btn.textContent = b.driver_id ? "Driver on the way" : "No driver nearby";
+  document.getElementById("result").style.display = "block";
+  document.getElementById("status").textContent =
+    b.driver_id ? "✅ Driver matched" : "😕 No idle driver within 3 km – try again in a minute";
+  document.getElementById("fare").textContent = "$" + b.fare_usd.toFixed(2);
+  document.getElementById("surge").innerHTML = b.surge > 1 ? `<span class="surge">${b.surge.toFixed(1)}× surge</span>` : "none";
+  document.getElementById("pickupEta").textContent = b.driver_id ? `${Math.round(b.pickup_eta_min)}–${Math.ceil(b.pickup_eta_p90_min)} min` : "–";
+  document.getElementById("tripEta").textContent = `${Math.round(b.trip_eta_min)}–${Math.ceil(b.trip_eta_p90_min)} min · ${b.trip_km.toFixed(1)} km`;
+  document.getElementById("driver").textContent = b.driver_id || "–";
+  document.getElementById("driverKm").textContent = b.driver_km != null ? b.driver_km.toFixed(2) + " km" : "–";
+  const screenMs = Math.round(performance.now() - sentAt);
+  document.getElementById("latency").textContent =
+    `Booking → screen ${screenMs} ms (model scoring ${b.scoring_ms} ms)`;
+  if (b.driver_id) moveDriver({ lat: b.driver_lat, lon: b.driver_lon, speed_kmph: 0, status: "on_trip" });
+}
+
+function moveDriver(p) {
+  const pos = [p.lat, p.lon];
+  if (!driverMarker) {
+    driverMarker = L.marker(pos, { icon: carIcon }).addTo(map);
+    map.fitBounds(L.latLngBounds([pos, pickup, drop]).pad(0.3));
+  } else {
+    driverMarker.setLatLng(pos);
+  }
+  driverMarker.bindTooltip(`${booking ? booking.driver_id : ""} · ${p.speed_kmph} km/h`);
+  if (driverLine) map.removeLayer(driverLine);
+  driverLine = L.polyline([pos, [pickup.lat, pickup.lng]], { color: "#111827", dashArray: "6 6", weight: 2 }).addTo(map);
+  const km = map.distance(pos, pickup) / 1000;
+  document.getElementById("driverKm").textContent = km.toFixed(2) + " km" + (km < 0.05 ? " · arrived" : "");
+}
+</script>
+</body>
+</html>

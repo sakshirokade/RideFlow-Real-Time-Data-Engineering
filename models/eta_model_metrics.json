@@ -1,0 +1,8 @@
+{
+  "test_trips": 190597,
+  "mae_min": 4.37,
+  "baseline_mae_min": 7.57,
+  "median_abs_error_min": 2.84,
+  "within_p90_share": 0.866,
+  "late_vs_p50_share": 0.539
+}

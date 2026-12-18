@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RideFlow – Ops dashboard</title>
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0f172a; color: #e2e8f0; }
+  header { padding: 12px 18px; display: flex; align-items: center; gap: 14px; }
+  header h1 { font-size: 18px; margin: 0; }
+  .live { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: #16a34a; color: #fff; }
+  .live.off { background: #dc2626; }
+  .grid { display: grid; grid-template-columns: 1fr 360px; gap: 12px; padding: 0 12px 12px; height: calc(100vh - 56px); }
+  #map { border-radius: 12px; }
+  .side { overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tile { background: #1e293b; border-radius: 10px; padding: 10px; }
+  .tile .v { font-size: 22px; font-weight: 700; }
+  .tile .l { font-size: 12px; color: #94a3b8; }
+  .ok { color: #4ade80; } .bad { color: #f87171; }
+  .box { background: #1e293b; border-radius: 10px; padding: 10px; font-size: 13px; }
+  .box h3 { margin: 0 0 8px; font-size: 13px; color: #94a3b8; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 3px 2px; border-bottom: 1px solid #334155; }
+  .layers button { background: #334155; color: #e2e8f0; border: 0; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+  .layers button.on { background: #6366f1; }
+  canvas { width: 100%; height: 60px; }
+  .legend { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #94a3b8; }
+  .legend span { width: 40px; height: 10px; display: inline-block; border-radius: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🚖 RideFlow ops · New York City</h1>
+  <span class="live off" id="live">connecting…</span>
+  <div class="layers">
+    <button data-layer="surge" class="on">Surge</button>
+    <button data-layer="requests">Demand</button>
+    <button data-layer="idle">Supply</button>
+    <button data-layer="forecast">Forecast 30 min</button>
+    <button data-layer="hints">Driver hints</button>
+  </div>
+  <div class="legend" id="legend"></div>
+</header>
+<div class="grid">
+  <div id="map"></div>
+  <div class="side">
+    <div class="tiles">
+      <div class="tile"><div class="v" id="eps">–</div><div class="l">events/s in</div></div>
+      <div class="tile"><div class="v" id="lag">–</div><div class="l">consumer lag (messages)</div></div>
+      <div class="tile"><div class="v" id="score">–</div><div class="l">AI scoring p95 (target &lt; 500 ms)</div></div>
+      <div class="tile"><div class="v" id="e2e">–</div><div class="l">event → screen p95 (target &lt; 3 s)</div></div>
+      <div class="tile"><div class="v" id="scored">–</div><div class="l">bookings scored / s</div></div>
+      <div class="tile"><div class="v" id="matched">–</div><div class="l">requests with a driver ≤ 3 km</div></div>
+      <div class="tile"><div class="v" id="idle">–</div><div class="l">idle drivers</div></div>
+      <div class="tile"><div class="v" id="surgeZones">–</div><div class="l">zones in surge</div></div>
+      <div class="tile"><div class="v" id="hotAge">–</div><div class="l">hot store age (Spark → Redis)</div></div>
+      <div class="tile"><div class="v" id="lagSplit" style="font-size:14px">–</div><div class="l">lag: matching / AI</div></div>
+    </div>
+    <div class="box"><h3>events/s (last 2 min)</h3><canvas id="spark" width="330" height="60"></canvas></div>
+    <div class="box"><h3>Top surge zones</h3><table id="topZones"></table></div>
+    <div class="box"><h3>Driver repositioning hints (next 15 min)</h3><table id="hints"></table></div>
+    <div class="box"><h3>Latest scored bookings</h3><table id="bookings"></table></div>
+  </div>
+</div>
+<script>
+const map = L.map("map", { zoomControl: true }).setView([40.75, -73.95], 12);
+L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+            { attribution: "© OpenStreetMap © CARTO", maxZoom: 19 }).addTo(map);
+
+let layerName = "surge", zones = [], forecast = [], hints = [], zoneLayer = L.layerGroup().addTo(map);
+const history = [];
+
+document.querySelectorAll(".layers button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll(".layers button").forEach((x) => x.classList.remove("on"));
+  b.classList.add("on"); layerName = b.dataset.layer; drawZones();
+});
+
+function color(v, max) {           // green -> yellow -> red
+  const t = Math.max(0, Math.min(1, v / max));
+  const r = Math.round(255 * Math.min(1, 2 * t)), g = Math.round(200 * Math.min(1, 2 * (1 - t)));
+  return `rgb(${r},${g},60)`;
+}
+
+function drawZones() {
+  zoneLayer.clearLayers();
+  if (layerName === "hints") return drawHints();
+  const rows = layerName === "forecast" ? forecast : zones;
+  const key = layerName === "forecast" ? "forecast_30min" : layerName;
+  const vals = rows.map((z) => layerName === "surge" ? z.surge - 1 : z[key]);
+  const max = layerName === "surge" ? 2 : Math.max(1, ...vals.slice().sort((a, b) => a - b).slice(-20, -1));
+  document.getElementById("legend").innerHTML =
+    `low <span style="background:linear-gradient(90deg,${color(0,1)},${color(.5,1)},${color(1,1)})"></span> high` +
+    (layerName === "surge" ? " (1.0× – 3.0×)" : ` (0 – ${Math.round(max)})`);
+  rows.forEach((z, i) => {
+    const v = vals[i];
+    if (layerName === "surge" && v <= 0) return;
+    const tip = layerName === "forecast"
+      ? `<b>${z.name ?? ""}</b> ${z.zone}<br>requests last 30 min: ${z.last_30min}<br>forecast next 30 min: ${z.forecast_30min}`
+      : `<b>${z.name ?? ""}</b> ${z.zone}<br>demand (last min): ${z.requests}<br>idle drivers: ${z.idle}<br>surge: ${z.surge.toFixed(1)}×`;
+    L.polygon(z.polygon, { weight: 0.5, color: "#0f172a", fillColor: color(v, max), fillOpacity: 0.6 })
+      .bindTooltip(tip).addTo(zoneLayer);
+  });
+  const top = zones.filter((z) => z.surge > 1).sort((a, b) => b.surge - a.surge).slice(0, 8);
+  document.getElementById("topZones").innerHTML = top.length
+    ? "<tr><td>zone</td><td>demand</td><td>idle</td><td>surge</td></tr>" +
+      top.map((z) => `<tr><td title="${z.zone}">${z.name ?? z.zone}</td><td>${z.requests}</td><td>${z.idle}</td><td class="bad">${z.surge.toFixed(1)}×</td></tr>`).join("")
+    : "<tr><td>No zone in surge right now</td></tr>";
+}
+
+function drawHints() {
+  document.getElementById("legend").innerHTML = "arrows: idle drivers → zone that will need them";
+  hints.forEach((h) => {
+    L.polyline([[h.from_lat, h.from_lon], [h.to_lat, h.to_lon]], { color: "#facc15", weight: 2 + Math.min(h.drivers, 8) })
+      .bindTooltip(`${h.drivers} idle drivers: ${h.from_name} → ${h.to_name}<br>${h.reason}`).addTo(zoneLayer);
+    L.circleMarker([h.to_lat, h.to_lon], { radius: 6, color: "#facc15", fillOpacity: 0.9 }).addTo(zoneLayer);
+  });
+}
+
+function drawHintTable() {
+  document.getElementById("hints").innerHTML = hints.length
+    ? "<tr><td>from</td><td>to</td><td>drivers</td><td>why</td></tr>" +
+      hints.slice(0, 8).map((h) => `<tr><td title="${h.from_zone}">${h.from_name ?? h.from_zone}</td><td title="${h.to_zone}">${h.to_name ?? h.to_zone}</td><td>${h.drivers}</td><td>${h.reason}</td></tr>`).join("")
+    : "<tr><td>No zone needs extra drivers in the next 15 min</td></tr>";
+}
+
+function setTile(id, value, good) {
+  const el = document.getElementById(id);
+  el.textContent = value;
+  el.className = "v" + (good === undefined ? "" : good ? " ok" : " bad");
+}
+
+function spark() {
+  const c = document.getElementById("spark"), g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  if (history.length < 2) return;
+  const max = Math.max(...history) * 1.1;
+  g.strokeStyle = "#818cf8"; g.lineWidth = 2; g.beginPath();
+  history.forEach((v, i) => {
+    const x = (i / (history.length - 1)) * c.width, y = c.height - (v / max) * c.height;
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  });
+  g.stroke();
+  g.fillStyle = "#94a3b8"; g.font = "11px system-ui"; g.fillText(Math.round(max / 1.1) + "/s", 2, 11);
+}
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ops`);
+  const live = document.getElementById("live");
+  ws.onopen = () => { live.textContent = "LIVE"; live.className = "live"; };
+  ws.onclose = () => { live.textContent = "reconnecting…"; live.className = "live off"; setTimeout(connect, 2000); };
+  ws.onmessage = (msg) => {
+    const m = JSON.parse(msg.data);
+    if (m.type === "zones") { zones = m.zones; drawZones(); }
+    if (m.type === "forecast") { forecast = m.zones; if (layerName === "forecast") drawZones(); }
+    if (m.type === "hints") { hints = m.hints; drawHintTable(); if (layerName === "hints") drawZones(); }
+    if (m.type === "metrics") {
+      const x = m.metrics;
+      const n = (v) => v == null ? "–" : Math.round(v).toLocaleString();
+      setTile("eps", n(x.events_per_s), x.events_per_s >= 1000);
+      setTile("lag", n(x.consumer_lag), x.consumer_lag < 5000);
+      setTile("score", x.scoring_p95_ms != null ? x.scoring_p95_ms + " ms" : "–", x.scoring_p95_ms < 500);
+      setTile("e2e", x.event_to_screen_p95_ms != null ? x.event_to_screen_p95_ms + " ms" : "–", x.event_to_screen_p95_ms < 3000);
+      setTile("scored", n(x.scored_per_s));
+      setTile("matched", x.matched_share != null ? Math.round(x.matched_share * 100) + "%" : "–");
+      setTile("idle", n(x.idle_drivers));
+      setTile("surgeZones", x.surge_zones ?? "–");
+      setTile("hotAge", x.hot_store_age_s != null ? x.hot_store_age_s + " s" : "–", x.hot_store_age_s < 5);
+      if (x.lag_by_service) setTile("lagSplit", `${n(x.lag_by_service.matching)} / ${n(x.lag_by_service.ai)}`);
+      if (x.events_per_s != null) history.push(x.events_per_s); if (history.length > 60) history.shift(); spark();
+      document.getElementById("bookings").innerHTML =
+        "<tr><td>type</td><td>pickup</td><td>trip</td><td>fare</td><td>surge</td></tr>" +
+        m.bookings.slice().reverse().map((b) =>
+          `<tr><td>${b.vehicle_type}</td><td>${b.pickup_eta_min ?? "–"} m</td><td>${b.trip_eta_min} m</td><td>$${b.fare_usd}</td><td>${b.surge}×</td></tr>`).join("");
+    }
+  };
+}
+connect();
+</script>
+</body>
+</html>

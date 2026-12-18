@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+events.jsonl
+*.log
+SURGE_ON
+data/trip_history.parquet
+*.parquet
+checkpoints/
+lake/
+logs/
